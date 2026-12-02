@@ -6,7 +6,16 @@
 
     const MODULE = 'auto_retry';
     const LOG = '[Auto Retry]';
-    const DEFAULTS = { enabled: true, maxRetries: 3, baseDelaySec: 3, debug: false };
+    const DEFAULTS = {
+        enabled: true,
+        maxRetries: 3,
+        delayMode: 'increasing', // 'fixed' | 'increasing' | 'custom'
+        baseDelaySec: 2,         // first retry delay (or the fixed delay)
+        stepSec: 1,              // added on each further retry (increasing mode)
+        maxDelaySec: 10,         // cap for increasing mode
+        customDelays: '1, 2, 4', // per-retry delays (custom mode); last one repeats
+        debug: false,
+    };
     const TRACKED_TYPES = new Set(['normal', 'swipe', 'regenerate']);
 
     let pending = null;       // the generation we are currently watching
@@ -94,6 +103,24 @@
         if (pending.idleTicks >= 2) handleFailure();
     }
 
+    // Delay in seconds before retry number `attempt` (1-based).
+    function computeDelaySec(attempt) {
+        const s = getSettings();
+        let sec;
+        if (s.delayMode === 'custom') {
+            const list = String(s.customDelays)
+                .split(',')
+                .map((x) => parseFloat(x.trim()))
+                .filter((x) => Number.isFinite(x) && x >= 0);
+            sec = list.length ? list[Math.min(attempt - 1, list.length - 1)] : s.baseDelaySec;
+        } else if (s.delayMode === 'increasing') {
+            sec = Math.min(s.baseDelaySec + s.stepSec * (attempt - 1), s.maxDelaySec);
+        } else {
+            sec = s.baseDelaySec;
+        }
+        return Math.max(0, sec);
+    }
+
     function handleFailure() {
         const failed = pending;
         pending = null;
@@ -107,9 +134,9 @@
         }
 
         retryCount++;
-        const delayMs = s.baseDelaySec * 1000 * retryCount; // 3s, 6s, 9s...
+        const delayMs = Math.round(computeDelaySec(retryCount) * 1000);
         toastr.warning(
-            `Generation failed. Retrying (${retryCount}/${s.maxRetries}) in ${delayMs / 1000}s...`,
+            `Generation failed. Retrying (${retryCount}/${s.maxRetries}) in ${Math.round(delayMs / 100) / 10}s...`,
             'Auto Retry',
         );
         log('Failure detected, scheduling retry', retryCount, 'of type', failed.type);
@@ -162,8 +189,26 @@
                     </label>
                     <label for="ar_max">Max retries</label>
                     <input type="number" id="ar_max" class="text_pole" min="1" max="10">
-                    <label for="ar_delay">Base delay (seconds, multiplied on each retry)</label>
-                    <input type="number" id="ar_delay" class="text_pole" min="1" max="60">
+                    <label for="ar_mode">Delay mode</label>
+                    <select id="ar_mode" class="text_pole">
+                        <option value="fixed">Fixed (same delay every retry)</option>
+                        <option value="increasing">Increasing (start + step, with a cap)</option>
+                        <option value="custom">Custom list (one delay per retry)</option>
+                    </select>
+                    <div class="ar_row ar_base">
+                        <label for="ar_delay">Delay / starting delay (seconds)</label>
+                        <input type="number" id="ar_delay" class="text_pole" min="0" max="120" step="0.5">
+                    </div>
+                    <div class="ar_row ar_inc">
+                        <label for="ar_step">Add per retry (seconds)</label>
+                        <input type="number" id="ar_step" class="text_pole" min="0" max="60" step="0.5">
+                        <label for="ar_cap">Maximum delay (seconds)</label>
+                        <input type="number" id="ar_cap" class="text_pole" min="0" max="120" step="0.5">
+                    </div>
+                    <div class="ar_row ar_custom">
+                        <label for="ar_custom">Delays in seconds, comma separated (the last one repeats)</label>
+                        <input type="text" id="ar_custom" class="text_pole" placeholder="1, 2, 4">
+                    </div>
                     <label class="checkbox_label" for="ar_debug">
                         <input type="checkbox" id="ar_debug">
                         <span>Debug logging (browser console)</span>
@@ -183,10 +228,38 @@
             s.maxRetries = Math.max(1, Math.min(10, Number($(this).val()) || DEFAULTS.maxRetries));
             ctx().saveSettingsDebounced();
         });
-        $('#ar_delay').val(s.baseDelaySec).on('input', function () {
-            s.baseDelaySec = Math.max(1, Math.min(60, Number($(this).val()) || DEFAULTS.baseDelaySec));
+        const num = (val, fallback, min, max) => {
+            const n = parseFloat(val);
+            return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+        };
+        const updateVisibility = () => {
+            $('.ar_inc').toggle(s.delayMode === 'increasing');
+            $('.ar_custom').toggle(s.delayMode === 'custom');
+            $('.ar_base').toggle(s.delayMode !== 'custom');
+        };
+
+        $('#ar_mode').val(s.delayMode).on('change', function () {
+            s.delayMode = $(this).val();
+            updateVisibility();
             ctx().saveSettingsDebounced();
         });
+        $('#ar_delay').val(s.baseDelaySec).on('input', function () {
+            s.baseDelaySec = num($(this).val(), DEFAULTS.baseDelaySec, 0, 120);
+            ctx().saveSettingsDebounced();
+        });
+        $('#ar_step').val(s.stepSec).on('input', function () {
+            s.stepSec = num($(this).val(), DEFAULTS.stepSec, 0, 60);
+            ctx().saveSettingsDebounced();
+        });
+        $('#ar_cap').val(s.maxDelaySec).on('input', function () {
+            s.maxDelaySec = num($(this).val(), DEFAULTS.maxDelaySec, 0, 120);
+            ctx().saveSettingsDebounced();
+        });
+        $('#ar_custom').val(s.customDelays).on('input', function () {
+            s.customDelays = String($(this).val());
+            ctx().saveSettingsDebounced();
+        });
+        updateVisibility();
         $('#ar_debug').prop('checked', s.debug).on('change', function () {
             s.debug = $(this).prop('checked');
             ctx().saveSettingsDebounced();
