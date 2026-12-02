@@ -14,6 +14,9 @@
         stepSec: 1,              // added on each further retry (increasing mode)
         maxDelaySec: 10,         // cap for increasing mode
         customDelays: '1, 2, 4', // per-retry delays (custom mode); last one repeats
+        detectErrorMarker: true, // treat replies containing a marker as failures
+        errorMarkers: '<!-- oai-proxy-error -->', // several markers can be separated with ||
+        deleteErrorReplies: true, // remove the error reply/swipe before retrying
         debug: false,
     };
     const TRACKED_TYPES = new Set(['normal', 'swipe', 'regenerate']);
@@ -23,6 +26,7 @@
     let retryTimer = null;    // timer for a scheduled retry
     let retryingNow = false;  // true while a generation started by us is starting up
     let retryingNowTimer = null;
+    let lastErrorSig = null;  // avoids handling the same error reply twice
 
     const ctx = () => SillyTavern.getContext();
 
@@ -71,8 +75,44 @@
             retryTimer = null;
         }
 
+        lastErrorSig = null;
         pending = { type: t, startedAt: Date.now(), idleTicks: 0 };
         log('Generation started:', t);
+    }
+
+    function hasErrorMarker(text) {
+        const s = getSettings();
+        if (!s.detectErrorMarker) return false;
+        const markers = String(s.errorMarkers)
+            .split('||')
+            .map((m) => m.trim())
+            .filter(Boolean);
+        return markers.some((m) => text.includes(m));
+    }
+
+    // Called whenever a reply arrives. A reply that contains an error marker
+    // (e.g. from a proxy) counts as a failure, not a success.
+    function onReply(messageId) {
+        const c = ctx();
+        const idx = Number.isInteger(messageId) ? messageId : c.chat.length - 1;
+        const msg = c.chat[idx];
+
+        if (msg && !msg.is_user && getSettings().enabled) {
+            const text = String(msg.mes ?? '');
+            if (hasErrorMarker(text)) {
+                const sig = `${idx}:${msg.swipe_id ?? 0}:${text.length}`;
+                if (sig === lastErrorSig) return; // second event for the same reply
+                if (pending) {
+                    lastErrorSig = sig;
+                    log('Error marker found in reply, treating as a failure.');
+                    const failed = pending;
+                    pending = null;
+                    scheduleRetry(failed, true);
+                }
+                return;
+            }
+        }
+        onSuccess();
     }
 
     function onSuccess() {
@@ -125,7 +165,10 @@
         const failed = pending;
         pending = null;
         if (!failed) return;
+        scheduleRetry(failed, false);
+    }
 
+    function scheduleRetry(failed, isErrorReply) {
         const s = getSettings();
         if (retryCount >= s.maxRetries) {
             toastr.error(`Gave up after ${s.maxRetries} retries.`, 'Auto Retry');
@@ -136,17 +179,50 @@
         retryCount++;
         const delayMs = Math.round(computeDelaySec(retryCount) * 1000);
         toastr.warning(
-            `Generation failed. Retrying (${retryCount}/${s.maxRetries}) in ${Math.round(delayMs / 100) / 10}s...`,
+            `${isErrorReply ? 'Error reply received' : 'Generation failed'}. ` +
+            `Retrying (${retryCount}/${s.maxRetries}) in ${Math.round(delayMs / 100) / 10}s...`,
             'Auto Retry',
         );
-        log('Failure detected, scheduling retry', retryCount, 'of type', failed.type);
+        log('Scheduling retry', retryCount, 'of type', failed.type, isErrorReply ? '(error reply)' : '');
 
         clearTimeout(retryTimer);
-        retryTimer = setTimeout(() => {
+        retryTimer = setTimeout(async () => {
             retryTimer = null;
             if (isGenerating()) return; // user already started something themselves
+            if (isErrorReply && getSettings().deleteErrorReplies) {
+                await deleteErrorReply(failed.type);
+            }
             doRetry(failed.type);
         }, delayMs);
+    }
+
+    // Removes the error reply (new message) or the error swipe, using slash commands.
+    async function deleteErrorReply(type) {
+        const c = ctx();
+        const run = c.executeSlashCommandsWithOptions || c.executeSlashCommands;
+        if (!run) {
+            toastr.warning('Could not delete the error reply automatically.', 'Auto Retry');
+            return;
+        }
+
+        try {
+            if (type === 'swipe') {
+                const names = ['swipes-del', 'swipedel'];
+                const known = c.SlashCommandParser?.commands;
+                const name = known ? names.find((n) => known[n]) : names[0];
+                if (!name) {
+                    toastr.warning('No swipe-delete command found; delete the error swipe manually.', 'Auto Retry');
+                    return;
+                }
+                await run(`/${name}`);
+            } else {
+                await run('/del 1');
+            }
+            log('Deleted error reply.');
+        } catch (err) {
+            console.error(LOG, 'Failed to delete error reply:', err);
+            toastr.warning('Could not delete the error reply automatically.', 'Auto Retry');
+        }
     }
 
     function doRetry(type) {
@@ -189,6 +265,16 @@
                     </label>
                     <label for="ar_max">Max retries</label>
                     <input type="number" id="ar_max" class="text_pole" min="1" max="10">
+                    <label class="checkbox_label" for="ar_marker_on">
+                        <input type="checkbox" id="ar_marker_on">
+                        <span>Also retry when a reply contains an error marker</span>
+                    </label>
+                    <label for="ar_marker">Error marker text (separate several with ||)</label>
+                    <input type="text" id="ar_marker" class="text_pole">
+                    <label class="checkbox_label" for="ar_del">
+                        <input type="checkbox" id="ar_del">
+                        <span>Delete the error reply before retrying</span>
+                    </label>
                     <label for="ar_mode">Delay mode</label>
                     <select id="ar_mode" class="text_pole">
                         <option value="fixed">Fixed (same delay every retry)</option>
@@ -228,6 +314,19 @@
             s.maxRetries = Math.max(1, Math.min(10, Number($(this).val()) || DEFAULTS.maxRetries));
             ctx().saveSettingsDebounced();
         });
+        $('#ar_marker_on').prop('checked', s.detectErrorMarker).on('change', function () {
+            s.detectErrorMarker = $(this).prop('checked');
+            ctx().saveSettingsDebounced();
+        });
+        $('#ar_marker').val(s.errorMarkers).on('input', function () {
+            s.errorMarkers = String($(this).val());
+            ctx().saveSettingsDebounced();
+        });
+        $('#ar_del').prop('checked', s.deleteErrorReplies).on('change', function () {
+            s.deleteErrorReplies = $(this).prop('checked');
+            ctx().saveSettingsDebounced();
+        });
+
         const num = (val, fallback, min, max) => {
             const n = parseFloat(val);
             return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
@@ -274,8 +373,8 @@
         buildSettingsUi();
 
         eventSource.on(event_types.GENERATION_STARTED, onGenerationStarted);
-        eventSource.on(event_types.MESSAGE_RECEIVED, onSuccess);
-        eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, onSuccess);
+        eventSource.on(event_types.MESSAGE_RECEIVED, onReply);
+        eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, onReply);
         eventSource.on(event_types.GENERATION_STOPPED, onStopped);
         eventSource.on(event_types.CHAT_CHANGED, resetState);
 
