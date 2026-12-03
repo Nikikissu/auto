@@ -17,6 +17,7 @@
         detectErrorMarker: true, // treat replies containing a marker as failures
         errorMarkers: '<!-- oai-proxy-error -->', // several markers can be separated with ||
         deleteErrorReplies: true, // remove the error reply/swipe before retrying
+        diagnostics: true, // record timing/visibility info about each generation request
         debug: false,
     };
     const TRACKED_TYPES = new Set(['normal', 'swipe', 'regenerate']);
@@ -247,6 +248,202 @@
         }
     }
 
+    // ---- Diagnostics: records what happens to every generation request ----
+    // Stored in this browser's localStorage. Helps find out WHY requests get aborted.
+
+    const DIAG_KEY = 'auto_retry_diag_log';
+    const DIAG_MAX = 40;
+    const LIFE_MAX = 100;
+    const lifecycle = []; // recent page/network events: { t, kind }
+
+    function noteLife(kind) {
+        lifecycle.push({ t: Date.now(), kind });
+        if (lifecycle.length > LIFE_MAX) lifecycle.shift();
+    }
+
+    function loadDiag() {
+        try { return JSON.parse(localStorage.getItem(DIAG_KEY) || '[]'); } catch { return []; }
+    }
+
+    function saveDiag(list) {
+        try { localStorage.setItem(DIAG_KEY, JSON.stringify(list.slice(-DIAG_MAX))); } catch { /* storage full or blocked */ }
+    }
+
+    function describeErr(err) {
+        return `${err?.name || 'Error'}: ${err?.message || String(err)}`;
+    }
+
+    function connInfo() {
+        const c = navigator.connection;
+        return c ? { type: c.effectiveType, rtt: c.rtt, down: c.downlink } : null;
+    }
+
+    function installDiagnostics() {
+        // Track page visibility, network changes, and freezes of the page's JavaScript.
+        document.addEventListener('visibilitychange', () => {
+            noteLife(document.visibilityState === 'hidden' ? 'page hidden' : 'page visible');
+        });
+        window.addEventListener('online', () => noteLife('browser says ONLINE'));
+        window.addEventListener('offline', () => noteLife('browser says OFFLINE'));
+        document.addEventListener('freeze', () => noteLife('page frozen'));
+        document.addEventListener('resume', () => noteLife('page resumed'));
+        navigator.connection?.addEventListener?.('change', () => {
+            noteLife(`connection changed (${navigator.connection.effectiveType})`);
+        });
+
+        // If the page's timers stall (tab throttled/suspended), the heartbeat notices the gap.
+        let lastBeat = Date.now();
+        setInterval(() => {
+            const now = Date.now();
+            const gap = now - lastBeat;
+            lastBeat = now;
+            if (gap > 4000) noteLife(`JS paused for ${Math.round(gap / 1000)}s`);
+        }, 1000);
+
+        // Wrap fetch so we can time generation requests. Behavior is unchanged.
+        if (window.__arFetchHooked) return;
+        window.__arFetchHooked = true;
+        const origFetch = window.fetch.bind(window);
+
+        window.fetch = function (input, init) {
+            let url = '';
+            try { url = typeof input === 'string' ? input : (input?.url || String(input)); } catch { /* ignore */ }
+            const method = String(init?.method || input?.method || 'GET').toUpperCase();
+            const isGeneration = method === 'POST' && /\/api\/backends\/[^?]*generate/.test(url);
+            if (!isGeneration || !getSettings().diagnostics) return origFetch(input, init);
+
+            const t0 = Date.now();
+            const body = init?.body;
+            const rec = {
+                t0,
+                url: url.replace(/^https?:\/\/[^/]+/, ''),
+                reqBytes: typeof body === 'string' ? body.length : null,
+                stream: typeof body === 'string' ? body.includes('"stream":true') : null,
+                retry: retryCount,
+                vis0: document.visibilityState,
+                online0: navigator.onLine,
+                conn: connInfo(),
+            };
+
+            let finished = false;
+            const finish = (patch) => {
+                if (finished) return;
+                finished = true;
+                const end = Date.now();
+                Object.assign(rec, patch);
+                rec.totalMs = end - t0;
+                rec.events = lifecycle
+                    .filter((e) => e.t >= t0 && e.t <= end + 50)
+                    .map((e) => ({ dt: e.t - t0, kind: e.kind }));
+                rec.visEnd = document.visibilityState;
+                const list = loadDiag();
+                list.push(rec);
+                saveDiag(list);
+            };
+
+            return origFetch(input, init).then(
+                (res) => {
+                    rec.status = res.status;
+                    rec.ttfbMs = Date.now() - t0;
+                    if (!res.body) {
+                        finish({ outcome: res.ok ? 'ok' : 'http error' });
+                        return res;
+                    }
+                    try {
+                        // Read a copy of the response in the background to time it. The original goes to SillyTavern untouched.
+                        const reader = res.clone().body.getReader();
+                        (async () => {
+                            let rx = 0;
+                            let firstMs = null;
+                            try {
+                                for (;;) {
+                                    const { done, value } = await reader.read();
+                                    if (done) break;
+                                    rx += value.length;
+                                    if (firstMs === null) firstMs = Date.now() - t0;
+                                }
+                                finish({ rxBytes: rx, firstChunkMs: firstMs, outcome: res.ok ? 'completed' : 'http error' });
+                            } catch (err) {
+                                finish({
+                                    rxBytes: rx,
+                                    firstChunkMs: firstMs,
+                                    outcome: init?.signal?.aborted ? 'aborted by page (Stop or new request)' : 'stream broke',
+                                    error: describeErr(err),
+                                });
+                            }
+                        })();
+                    } catch {
+                        finish({ outcome: res.ok ? 'ok (untracked)' : 'http error' });
+                    }
+                    return res;
+                },
+                (err) => {
+                    finish({
+                        outcome: init?.signal?.aborted ? 'aborted by page (Stop or new request)' : 'request failed',
+                        error: describeErr(err),
+                    });
+                    throw err;
+                },
+            );
+        };
+    }
+
+    const fmtS = (ms) => (ms == null ? '-' : `${(ms / 1000).toFixed(1)}s`);
+    const fmtKB = (b) => (b == null ? '?' : `${(b / 1024).toFixed(1)} KB`);
+    const avg = (arr) => (arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : null);
+
+    function median(arr) {
+        if (!arr.length) return null;
+        const s = [...arr].sort((a, b) => a - b);
+        return s[Math.floor(s.length / 2)];
+    }
+
+    function buildReport() {
+        const list = loadDiag();
+        if (!list.length) return 'No generation requests recorded yet. Send a message, then press Show log again.';
+
+        const isOk = (r) => r.outcome === 'completed' || String(r.outcome).startsWith('ok');
+        const isFail = (r) => r.outcome === 'request failed' || r.outcome === 'stream broke';
+        const ok = list.filter(isOk);
+        const fail = list.filter(isFail);
+        const httpErr = list.filter((r) => r.outcome === 'http error');
+        const stopped = list.filter((r) => String(r.outcome).startsWith('aborted by page'));
+        const hiddenFails = fail.filter((r) => r.vis0 === 'hidden' || r.visEnd === 'hidden' || (r.events || []).some((e) => /hidden|paused|frozen/.test(e.kind)));
+
+        const lines = [];
+        lines.push('SUMMARY');
+        lines.push(`Requests: ${list.length}  |  ok: ${ok.length}  |  failed: ${fail.length}  |  HTTP errors: ${httpErr.length}  |  stopped by page: ${stopped.length}`);
+        lines.push(`Avg request size: ok ${fmtKB(avg(ok.map((r) => r.reqBytes).filter((x) => x != null)))}, failed ${fmtKB(avg(fail.map((r) => r.reqBytes).filter((x) => x != null)))}`);
+        lines.push(`Median time to failure: ${fmtS(median(fail.map((r) => r.totalMs)))}`);
+        lines.push(`Failures with the page hidden / paused / frozen: ${hiddenFails.length} of ${fail.length}`);
+        lines.push('');
+        lines.push('REQUESTS (newest first)');
+
+        [...list].reverse().forEach((r, i) => {
+            const n = list.length - i;
+            const time = new Date(r.t0).toLocaleTimeString();
+            const bits = [`#${n}  ${time}`, r.stream === null ? '' : (r.stream ? 'streaming' : 'not streaming'), `req ${fmtKB(r.reqBytes)}`];
+            if (r.retry) bits.push(`extension retry ${r.retry}`);
+            lines.push(bits.filter(Boolean).join('  '));
+
+            const detail = [`${String(r.outcome).toUpperCase()} after ${fmtS(r.totalMs)}`];
+            if (r.status != null) detail.push(`HTTP ${r.status}`);
+            if (r.ttfbMs != null) detail.push(`headers ${fmtS(r.ttfbMs)}`);
+            if (r.firstChunkMs != null) detail.push(`first data ${fmtS(r.firstChunkMs)}`);
+            if (r.rxBytes != null) detail.push(`received ${fmtKB(r.rxBytes)}`);
+            lines.push(`   -> ${detail.join(', ')}`);
+
+            if (r.error) lines.push(`   error: ${r.error}`);
+
+            const ev = (r.events || []).map((e) => `${e.kind} at +${fmtS(e.dt)}`);
+            const net = r.conn ? `, net ${r.conn.type || '?'} rtt ${r.conn.rtt ?? '?'}ms` : '';
+            lines.push(`   page: ${r.vis0} at start${r.online0 === false ? ', OFFLINE at start' : ''}${net}`);
+            lines.push(`   events: ${ev.length ? ev.join('; ') : 'none'}`);
+        });
+
+        return lines.join('\n');
+    }
+
     // ---- Settings UI ----
 
     function buildSettingsUi() {
@@ -295,6 +492,17 @@
                         <label for="ar_custom">Delays in seconds, comma separated (the last one repeats)</label>
                         <input type="text" id="ar_custom" class="text_pole" placeholder="1, 2, 4">
                     </div>
+                    <hr>
+                    <label class="checkbox_label" for="ar_diag_on">
+                        <input type="checkbox" id="ar_diag_on">
+                        <span>Record diagnostics for generation requests</span>
+                    </label>
+                    <div class="flex-container">
+                        <div class="menu_button" id="ar_diag_show">Show log</div>
+                        <div class="menu_button" id="ar_diag_copy">Copy</div>
+                        <div class="menu_button" id="ar_diag_clear">Clear</div>
+                    </div>
+                    <textarea id="ar_diag_out" class="text_pole" readonly rows="14" style="display:none; font-family:monospace; font-size:11px; white-space:pre; overflow:auto;"></textarea>
                     <label class="checkbox_label" for="ar_debug">
                         <input type="checkbox" id="ar_debug">
                         <span>Debug logging (browser console)</span>
@@ -359,6 +567,29 @@
             ctx().saveSettingsDebounced();
         });
         updateVisibility();
+        $('#ar_diag_on').prop('checked', s.diagnostics).on('change', function () {
+            s.diagnostics = $(this).prop('checked');
+            ctx().saveSettingsDebounced();
+        });
+        $('#ar_diag_show').on('click', () => {
+            $('#ar_diag_out').val(buildReport()).show();
+        });
+        $('#ar_diag_copy').on('click', () => {
+            const box = $('#ar_diag_out');
+            box.val(buildReport()).show();
+            box[0].focus();
+            box[0].select();
+            let copied = false;
+            try { copied = document.execCommand('copy'); } catch { /* ignore */ }
+            toastr[copied ? 'success' : 'info'](
+                copied ? 'Log copied.' : 'Select the text in the box and copy it manually.',
+                'Auto Retry',
+            );
+        });
+        $('#ar_diag_clear').on('click', () => {
+            try { localStorage.removeItem(DIAG_KEY); } catch { /* ignore */ }
+            $('#ar_diag_out').val('Log cleared.').show();
+        });
         $('#ar_debug').prop('checked', s.debug).on('change', function () {
             s.debug = $(this).prop('checked');
             ctx().saveSettingsDebounced();
@@ -371,6 +602,7 @@
         const { eventSource, event_types } = ctx();
 
         buildSettingsUi();
+        installDiagnostics();
 
         eventSource.on(event_types.GENERATION_STARTED, onGenerationStarted);
         eventSource.on(event_types.MESSAGE_RECEIVED, onReply);
